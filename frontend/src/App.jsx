@@ -8,7 +8,11 @@ import './App.css';
 
 const BACKEND = process.env.REACT_APP_BACKEND_URL || 'http://localhost:4000';
 
-async function generateResponseFromServer(prompt, token) {
+async function generateResponseFromServer(prompt, token, conversationHistory = [], useStreaming = true) {
+  if (useStreaming) {
+    return generateStreamingResponse(prompt, token, conversationHistory);
+  }
+
   try {
     const headers = { 'Content-Type': 'application/json' };
     if (token) {
@@ -18,7 +22,7 @@ async function generateResponseFromServer(prompt, token) {
     const res = await fetch(`${BACKEND}/api/generate`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ prompt })
+      body: JSON.stringify({ prompt, conversationHistory })
     });
     
     if (res.status === 401) {
@@ -33,6 +37,87 @@ async function generateResponseFromServer(prompt, token) {
   } catch (e) {
     return { text: 'Error contacting backend: ' + String(e) };
   }
+}
+
+async function generateStreamingResponse(prompt, token, conversationHistory) {
+  return new Promise((resolve, reject) => {
+    const headers = { 'Content-Type': 'application/json' };
+    if (token) {
+      headers['Authorization'] = `Bearer ${token}`;
+    }
+
+    fetch(`${BACKEND}/api/generate/stream`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ prompt, conversationHistory })
+    })
+      .then(res => {
+        if (res.status === 401) {
+          localStorage.removeItem('authToken');
+          localStorage.removeItem('user');
+          reject(new Error('Authentication expired. Please login again.'));
+          return;
+        }
+
+        if (!res.ok) {
+          reject(new Error(`HTTP error! status: ${res.status}`));
+          return;
+        }
+
+        const reader = res.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let fullResponse = '';
+
+        const readChunk = () => {
+          reader.read().then(({ done, value }) => {
+            if (done) {
+              resolve({ text: fullResponse, streaming: true });
+              return;
+            }
+
+            buffer += decoder.decode(value, { stream: true });
+            const lines = buffer.split('\n');
+            buffer = lines.pop() || '';
+
+            for (const line of lines) {
+              if (line.startsWith('data: ')) {
+                try {
+                  const data = JSON.parse(line.slice(6));
+                  
+                  if (data.type === 'token' && data.content) {
+                    fullResponse += data.content;
+                    // Emit streaming event
+                    window.dispatchEvent(new CustomEvent('streamingToken', { 
+                      detail: { content: data.content, full: fullResponse } 
+                    }));
+                  } else if (data.type === 'error') {
+                    // Handle error - emit it as a message and resolve with error text
+                    const errorText = data.content || 'I apologize, but I encountered an error. Please try again.';
+                    fullResponse = errorText;
+                    window.dispatchEvent(new CustomEvent('streamingToken', { 
+                      detail: { content: errorText, full: errorText } 
+                    }));
+                    resolve({ text: errorText, streaming: true, error: true });
+                    return;
+                  } else if (data.type === 'done') {
+                    resolve({ text: fullResponse, streaming: true });
+                    return;
+                  }
+                } catch (e) {
+                  console.warn('Failed to parse SSE data:', e);
+                }
+              }
+            }
+
+            readChunk();
+          }).catch(reject);
+        };
+
+        readChunk();
+      })
+      .catch(reject);
+  });
 }
 
 export default function App() {
@@ -202,38 +287,66 @@ export default function App() {
       return;
     }
 
-    setMessages(prev => [...prev, { role: 'user', content: userMsg }]);
-    const context = messages.map(m => `${m.role}: ${m.content}`).join('\n');
+    // Create deterministic ids for messages so streaming updates can target them reliably
+    const idBase = `msg_${Date.now()}_${Math.random().toString(36).substr(2, 9)}`;
+    const userMessage = { id: `${idBase}_user`, role: 'user', content: userMsg };
+    const assistantMessage = { id: `${idBase}_assistant`, role: 'assistant', content: '' };
 
-    const prompt = `
-You are an AI personal assistant. Speak naturally, remember context, and call tools when needed.
+    // Build the new messages array and set state once
+    const newMessages = [...messages, userMessage, assistantMessage];
+    setMessages(newMessages);
 
-Available tools:
-${toolDescriptions}
+    // Format conversation history for backend using the new messages (includes the user's message)
+    const conversationHistory = newMessages.map(m => ({
+      role: m.role === 'system' ? 'user' : m.role,
+      content: m.content
+    }));
 
-If a tool is needed, reply ONLY in JSON:
-{ "tool": "toolName", "args": {...} }
+    const assistantMessageId = assistantMessage.id;
 
-Otherwise, just answer normally.
+    // Set up streaming listener that updates the assistant message by id
+    const streamingHandler = (event) => {
+      const { full } = event.detail;
+      setMessages(prev => prev.map(m => m.id === assistantMessageId ? { ...m, content: full } : m));
+    };
 
-Conversation so far:
-${context}
-user: ${userMsg}
-    `;
+    window.addEventListener('streamingToken', streamingHandler);
 
     try {
-      const response = await generateResponseFromServer(prompt, authToken);
-      const text = response.text?.trim?.() ?? String(response).trim();
+      // Use streaming by default for better UX
+      const response = await generateResponseFromServer(
+        userMsg, 
+        authToken, 
+        conversationHistory,
+        true // useStreaming = true
+      );
+      
+      const text = response.text?.trim?.() ?? '';
+
+      // Remove streaming listener
+      window.removeEventListener('streamingToken', streamingHandler);
 
       if (!text) {
-        setMessages(prev => [...prev, { 
-          role: 'assistant', 
-          content: 'Sorry, I didn\'t receive a response. Please try again.' 
-        }]);
+        setMessages(prev => {
+          const updated = [...prev];
+          if (updated[assistantMessageIndex]) {
+            updated[assistantMessageIndex].content = 'Sorry, I didn\'t receive a response. Please try again.';
+          }
+          return updated;
+        });
         return;
       }
 
-      // Try parse tool call with validation
+      // Update final message
+      setMessages(prev => {
+        const updated = [...prev];
+        if (updated[assistantMessageIndex]) {
+          updated[assistantMessageIndex].content = text;
+        }
+        return updated;
+      });
+
+      // Try parse tool call with validation (for backward compatibility)
       try {
         const parsed = JSON.parse(text);
         if (parsed.tool && typeof parsed.tool === 'string') {
@@ -244,7 +357,6 @@ user: ${userMsg}
             // Sanitize arguments (basic validation)
             const sanitizedArgs = args.map(arg => {
               if (typeof arg === 'string') {
-                // Remove potentially dangerous characters
                 return arg.replace(/[<>\"'&]/g, '');
               }
               return arg;
@@ -252,22 +364,34 @@ user: ${userMsg}
             
             try {
               const result = await tools[parsed.tool].fn(...sanitizedArgs);
-              setMessages(prev => [...prev, { role: 'assistant', content: result }]);
+              setMessages(prev => {
+                const updated = [...prev];
+                if (updated[assistantMessageIndex]) {
+                  updated[assistantMessageIndex].content = result;
+                }
+                return updated;
+              });
               speak(result);
               return;
             } catch (toolError) {
               console.error('Tool execution error:', toolError);
-              setMessages(prev => [...prev, { 
-                role: 'assistant', 
-                content: `Error executing ${parsed.tool}: ${toolError.message || 'Unknown error'}` 
-              }]);
+              setMessages(prev => {
+                const updated = [...prev];
+                if (updated[assistantMessageIndex]) {
+                  updated[assistantMessageIndex].content = `Error executing ${parsed.tool}: ${toolError.message || 'Unknown error'}`;
+                }
+                return updated;
+              });
               return;
             }
           } else {
-            setMessages(prev => [...prev, { 
-              role: 'assistant', 
-              content: `Tool "${parsed.tool}" not found or not available.` 
-            }]);
+            setMessages(prev => {
+              const updated = [...prev];
+              if (updated[assistantMessageIndex]) {
+                updated[assistantMessageIndex].content = `Tool "${parsed.tool}" not found or not available.`;
+              }
+              return updated;
+            });
             return;
           }
         }
@@ -276,14 +400,23 @@ user: ${userMsg}
         console.log('Response is not a tool call, treating as regular message');
       }
 
-      setMessages(prev => [...prev, { role: 'assistant', content: text }]);
       speak(text);
     } catch (error) {
+      // Remove streaming listener on error
+      window.removeEventListener('streamingToken', streamingHandler);
+      
       console.error('Error handling user message:', error);
-      setMessages(prev => [...prev, { 
-        role: 'assistant', 
-        content: 'Sorry, I encountered an error processing your request. Please try again.' 
-      }]);
+      const errorMessage = error.message || 'Sorry, I encountered an error processing your request. Please try again.';
+      setMessages(prev => {
+        const updated = [...prev];
+        if (updated[assistantMessageIndex]) {
+          updated[assistantMessageIndex].content = errorMessage;
+        } else {
+          // If message doesn't exist, add it
+          updated.push({ role: 'assistant', content: errorMessage });
+        }
+        return updated;
+      });
     }
   }
 
