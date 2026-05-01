@@ -1,0 +1,17 @@
+{
+  "allowedTools": [
+    "getTime",
+    "getDate",
+    "getWeather",
+    "createTask",
+    "openWebsite",
+    "sendEmail",
+    "searchFiles",
+    "summarizePdf",
+    "createReminder",
+    "extractText"
+  ],
+  "sensitiveToolsRequireConfirmation": ["openWebsite", "sendEmail"],
+  "fileSearchAllowlist": ["docs", "ai-engine", "backend", "frontend/src"],
+  "maxFileSearchResults": 20
+}
