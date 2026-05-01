@@ -1,76 +1,68 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
-
-// In-memory user storage (replace with database in production)
-let users = [];
-
-class User {
-  constructor({ id, email, password, name }) {
-    this.id = id;
-    this.email = email;
-    this.password = password;
-    this.name = name;
-    this.createdAt = new Date();
-    this.lastLogin = null;
-  }
-
-  static async create({ email, password, name }) {
-    // Check if user already exists
-    const existingUser = users.find(u => u.email === email);
-    if (existingUser) {
-      throw new Error('User already exists');
-    }
-
-    // Hash password
-    const saltRounds = 12;
-    const hashedPassword = await bcrypt.hash(password, saltRounds);
-
-    // Create user
-    const id = Date.now().toString();
-    const user = new User({
-      id,
-      email,
-      password: hashedPassword,
-      name
+const userSchema = new mongoose.Schema({
+    email: { type: String, required: true, unique: true, lowercase: true, trim: true },
+    password: { type: String, required: true, minlength: 6 },
+    name: { type: String, required: true, trim: true },
+    mode: {
+        type: String,
+        enum: ['student', 'professional'],
+        default: 'professional'
+    },
+    role: {
+        type: String,
+        enum: ['user', 'admin'],
+        default: 'user'
+    },
+    authProvider: {
+        type: String,
+        enum: ['local', 'google'],
+        default: 'local'
+    },
+    oauthSubject: { type: String, default: null, index: true },
+    preferences: {
+        voice: { type: String, default: 'default' },
+        language: { type: String, default: 'en-US' }
+    },
+    refreshToken: { type: String, default: null },
+    lastLogin: { type: Date, default: null }
+}, { timestamps: true });
+userSchema.pre('save', async function hashPassword(next) {
+    if (!this.isModified('password'))
+        return next();
+    this.password = await bcrypt.hash(this.password, 12);
+    next();
+});
+userSchema.methods.validatePassword = function validatePassword(password) {
+    return bcrypt.compare(password, this.password);
+};
+userSchema.methods.generateToken = function generateToken() {
+    return jwt.sign({ id: this.id, email: this.email, role: this.role || 'user' }, process.env.JWT_SECRET, {
+        expiresIn: '15m'
     });
-
-    users.push(user);
-    return user;
-  }
-
-  static async findByEmail(email) {
-    return users.find(u => u.email === email);
-  }
-
-  static async findById(id) {
-    return users.find(u => u.id === id);
-  }
-
-  async validatePassword(password) {
-    return await bcrypt.compare(password, this.password);
-  }
-
-  generateToken() {
-    return jwt.sign(
-      { id: this.id, email: this.email },
-      process.env.JWT_SECRET,
-      { expiresIn: '24h' }
-    );
-  }
-
-  toJSON() {
+};
+userSchema.methods.generateRefreshToken = function generateRefreshToken() {
+    return jwt.sign({ id: this.id, email: this.email, role: this.role || 'user', type: 'refresh' }, process.env.JWT_SECRET, {
+        expiresIn: '7d'
+    });
+};
+userSchema.methods.publicProfile = function publicProfile() {
     return {
-      id: this.id,
-      email: this.email,
-      name: this.name,
-      createdAt: this.createdAt,
-      lastLogin: this.lastLogin
+        id: this.id,
+        email: this.email,
+        name: this.name,
+        mode: this.mode,
+        role: this.role,
+        authProvider: this.authProvider,
+        preferences: this.preferences,
+        createdAt: this.createdAt,
+        lastLogin: this.lastLogin
     };
-  }
-
-  updateLastLogin() {
-    this.lastLogin = new Date();
-  }
-}
-
-module.exports = User;
+};
+userSchema.statics.findByEmail = function findByEmail(email) {
+    return this.findOne({ email: email.toLowerCase() });
+};
+module.exports = mongoose.model('User', userSchema);
